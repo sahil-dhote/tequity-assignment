@@ -16,7 +16,7 @@
   - New edits keep arriving while we drain. At 80 a second, 80 − 20 = 60 a second is free for the backlog.
   - 432,000 ÷ 60 = 7,200 seconds, which is 120 minutes to catch up.
   - At the steady-state rate of 50 a second, it would be 432,000 ÷ (50 − 20) = 14,400 seconds, which is 240 minutes. That is why I raise the rate for the drain.
-  - The reconciliation queries in 1.3 also count toward the cap. I assume they are a small number of bulk requests, so they do not change the result materially.
+  - The reconciliation queries (section 1.4, question 1) also count toward the cap. I assume they are a small number of bulk requests, so they do not change the result materially.
 
 ### 1.2 Changed fields only, or the full record
 
@@ -39,7 +39,51 @@
 4. **When two portal users edit the same field, what does the second one see?** I assume the later commit wins, the earlier value stays in history, and the second user's screen refreshes on the next load. If the client wants a warning ("someone else changed this"), I would add a version check on save.
 5. **Webhook shape.** Assumed changed fields only (see 1.2). If Salesforce always sends the full record, the diff against `sf_last_value` becomes the normal path, not the exception.
 6. **Does one API call carry several fields of a record?** Assumed yes, but the numbers count one call per edit anyway.
-7. **Peak rate.** If the real peak is 5 times higher (100 a second), the outbound rate cannot keep up, because the cap is 100 and our share is already over the steady-state limit. I would then need batching, or I would ask whether the cap is per request or per record.
+7. **Peak rate.** If the real peak is 5 times higher (100 edits a second, all outbound), it reaches the whole 100 a second cap. Steady state at 50 a second would fall behind, and there would be no headroom for retries or catch-up, so the backlog would never drain. I would then need to merge several edits to one record into one call, or ask the client for a higher cap.
+
+## 3. Subproblems, in the order I would build them
+
+Risk here means the cost of being wrong: a mistake in an early item forces a redo of everything built on it. The riskiest items come first, and each is named as a problem before any component is added for it.
+
+0. **Close the unknowns that change the design (no code).**
+   - Questions 1, 2 and 3 in section 1.4 (changed-records query, conditional update, clock skew) decide the conflict rule and the outage recovery.
+   - Why first: asking the client is cheap now and expensive after the design is built on a wrong guess.
+1. **Per-field data model and history.**
+   - Each field stores its current value, `sf_last_value`, the time and source of the edit that set it (`sf_time`, `portal_time`), and the actor.
+   - Every change goes into an append-only history table.
+   - Why: every other rule (order, duplicates, loops, conflicts) depends on this shape. If it is wrong, everything on top is redone.
+2. **The winner rule (conflict and out-of-order).**
+   - Same side: each clock is compared only with itself, per field.
+   - Opposite sides: the skew-window rule in section 7.
+   - An older edit is kept in the history but does not become the current value.
+   - Why: it is the hardest logic and the most likely to be subtly wrong. It is pure logic, so it can be tested with no network.
+3. **Inbound path (webhook to Postgres).**
+   - Authenticate the webhook (shared secret or signature), store it, and answer 2xx quickly so Salesforce does not time out and resend.
+   - Drop a repeated `eventId` with a unique constraint, apply the winner rule, and save, all in one transaction.
+   - Rule: an inbound change never creates an outbound job. This is the structural half of the loop rule.
+   - Why: small once 1 and 2 exist. It also covers the duplicate and out-of-order rules.
+4. **Loop prevention.**
+   - Structural rule above: only a portal-origin edit creates an outbound job.
+   - Echo check: when our own update comes back as a webhook, treat it as a no-op if its value equals what we sent (`sf_last_value` or the pending job's value). The integration user in `changedBy` is only a cheap first filter, because it can be wrong if someone else uses that account.
+   - Why before outbound: otherwise a loop starts the first time outbound is tested.
+5. **Outbound queue in Postgres.**
+   - A portal edit is saved together with a pending job, in one transaction, so there is never an edit without a job.
+   - Jobs survive a restart.
+   - Jobs for the same record are sent in order, and several waiting jobs for one record may be merged into one call.
+   - Why before the worker: the outage rule depends on the work being on disk.
+6. **Sync worker with the rate limit.**
+   - Steady state 50 calls a second, catch-up 80 a second, both counting retries. Slow down when Salesforce says to, and keep the job.
+   - Retry failures without losing the job.
+   - 30-second target: the worker polls for new jobs every second or two, so the sync delay stays well under 30 seconds when both systems are up.
+   - Why: it holds the outage and catch-up risk. It needs the queue (5) first.
+7. **Outage recovery.**
+   - After the outage: reconcile with the changed-records query (question 1), apply the results through the winner rule, then drain the queue, dropping any push a newer Salesforce edit now beats (section 7).
+   - Why: it depends on an assumed API, so it is the riskiest part of the outage plan. It comes after 6 because it uses the worker.
+8. **Fake Salesforce and demo (optional code).**
+   - Check the four rules end to end: a duplicate, an older event after a newer one, an echo that must not be sent back, and a restart while Salesforce is down.
+   - Why last: it checks the earlier work rather than adding to it.
+
+The thread running through this: the risky parts are the data rules (1 and 2) and the durability and rate behaviour (5 to 7). Everything else is plumbing around them. The data rules come first because they are cheap to test and costly to get wrong. I add a component, such as the queue or the worker, only when a specific subproblem needs it.
 
 ## 7. The rule when both sides change the same record
 
@@ -63,4 +107,11 @@ If the reconciliation query is not available (question 1 answered no), this chec
 
 ## Still to write
 
-Subproblems and build order, the data (section 4 referenced above: per field `value`, `sf_last_value`, `sf_time`, `portal_time`, plus an append-only history table and a processed-events table), inbound path, outbound path, duplicates and out-of-order, the loop rule, monitoring numbers, and what is left out.
+Section 2 (systems, who calls whom, whether the webhook endpoint and sync worker are one service or two, and what crosses between them), section 4 (the data: per field `value`, `sf_last_value`, `sf_time`, `portal_time`, plus the append-only history table, a processed-events table and the outbound job table), sections 5 and 6 (inbound and outbound paths), 8 (duplicates and out-of-order), 9 (the loop rule), 10 (the outage, with the arithmetic from 1.1), 11 (three numbers to watch and when to call someone), and 12 (what is left out).
+
+
+
+
+
+
+
