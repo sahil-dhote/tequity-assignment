@@ -167,7 +167,7 @@ The thread running through this: the risky parts are the data rules (1 and 2) an
 
 ### `outbound_jobs`, the handoff to the worker
 
-- `id`, `record_id`, `op` ('create' or 'update'), `changed_fields` (json of field names and the values sent), `edit_at` (the portal commit time of the edit), `status` (pending, in_flight, done, failed), `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at`.
+- `id`, `record_id`, `op` ('create' or 'update'), `changed_fields` (the field names), `sent_values` (json of the values actually sent, filled in when the call succeeds, used to recognise the echo), `edit_at` (the portal commit time of the edit), `status` (pending, in_flight, done, failed), `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at`.
 - Only portal edits create jobs.
 - Before sending, the worker checks each field against `record_fields`. If a newer Salesforce edit now holds it, the field is dropped from the job (section 7).
 - Done jobs are kept for a while (for example 24 hours) so we can recognise an echo.
@@ -189,9 +189,68 @@ Finance sets the city to A, and we send it. Two seconds later, before the echo o
 - **Parent not yet known.** A contact webhook can arrive before its customer. I would store the customer's Salesforce id and resolve it when the customer arrives.
 - **History growth.** At 5M records and a few fields each, `field_history` will be large. Partitioning it by date is left out of this weekend's work.
 
+## 5. The inbound path (Salesforce to Postgres)
+
+1. Salesforce sends `POST /webhooks/salesforce`. The service checks the signature and the shape of the body. A bad signature gets 401 and nothing is stored. Fields outside the allowed list are ignored and logged.
+2. Open a Postgres transaction.
+3. Insert `eventId` into `processed_events` with `ON CONFLICT DO NOTHING`. If no row was inserted, this is a duplicate. Commit, return 200, and stop (section 8).
+4. Find the `records` row by `sf_id`, then by `external_id`. If none exists, create it, with its `record_fields` rows, from the webhook. This covers creates that start in Salesforce. (The lookup by `external_id` is what matches the echo of a record we created ourselves.)
+5. Lock that `records` row with `SELECT ... FOR UPDATE`. This makes a webhook and a portal save on the same record take turns.
+6. For each field in `changedFields`, read its `record_fields` row and decide, in this order:
+   1. **Echo of our own write.** `changedBy` is the integration user, and a done job in `outbound_jobs` sent this same value for this field. Set `sf_last_value` only. Leave `value` and the times alone, and write no history (the portal edit is already in history). Stop for this field (section 9).
+   2. **Older than Salesforce's own latest.** `occurredAt` is strictly older than `last_sf_at`. Insert a `field_history` row with `became_current = false`, and change nothing else. (If the times are equal, the higher `eventId` wins, so the result does not depend on arrival order.)
+   3. **Newer for Salesforce, so it is Salesforce's latest value.** Set `sf_last_value` and `last_sf_at = occurredAt` (and `last_sf_event_id`). Then decide whether it also becomes the current value:
+      - If the current value was set by Salesforce, it becomes current.
+      - If the current value was set by the portal, apply the cross-side rule in section 7. It becomes current unless `occurredAt` is earlier than `last_portal_at` by more than the skew window. Inside the window, Salesforce wins the tiebreak. If it loses, it is history only, with `became_current = false` and the reason.
+   4. **If it becomes current:** update `value`, `set_by = 'sf'`, `updated_at = now()` and `updated_by = changedBy`, and insert a `field_history` row with `became_current = true`. If a pending job holds this field, remove the field from the job (section 7).
+   5. If the value already equals the current value, change no `value` and write no extra history. The times in step 3 still move forward.
+7. Write nothing to `outbound_jobs`. Inbound changes never go back out.
+8. Commit and return 200.
+
+If a full record arrives: in step 6, compare each field to `sf_last_value` (section 1.2), not to `value`. Fields equal to `sf_last_value` are skipped. Only the real differences go through the steps above.
+
+## 6. The outbound path (portal to Salesforce)
+
+**Portal save, handled by the service**
+
+1. A finance user saves, so the portal sends `PATCH /records/:id` with an idempotency key. A repeated key returns the earlier result. The actor is the logged-in user.
+2. Check that every field is one of the allowed fields.
+3. Open a transaction and lock the `records` row.
+4. Take the edit time after the lock is held, with `clock_timestamp()` on the database. `now()` would give the transaction start, which can be earlier than a save that locked the row first. Never use the browser or the portal server clock.
+5. For each field, skip it if the value is unchanged. Otherwise:
+   - If the field's current value was set by Salesforce, apply the section 7 rule. The portal edit wins only if the edit time is later than `last_sf_at` by more than the skew window. Otherwise Salesforce wins, and the portal edit is history only with `became_current = false`, no job is written for it, and the response tells the user the field was changed in Salesforce at the same time.
+   - Otherwise update `record_fields`: `set_by = 'portal'`, `last_portal_at` = the edit time, `portal_version` + 1, `updated_at`, `updated_by = actor`. `last_sf_at` and `sf_last_value` are not touched. Insert a `field_history` row with `source = 'portal'` and `became_current = true`.
+6. If anything became current, write an `outbound_jobs` row with `status = 'pending'`, the changed field names and `edit_at`. If the record already has a pending job (not in flight), add the field names to it instead of creating a second job.
+7. Commit and answer the user. They never wait on Salesforce.
+
+**Sync worker, running continuously**
+
+8. Claim ready jobs: `status = 'pending' AND next_attempt_at <= now()`, ordered by `created_at`, using `FOR UPDATE SKIP LOCKED`. Skip a record that already has an `in_flight` job, so jobs for one record are never sent in parallel or out of order. Set `status = 'in_flight'` and `locked_until = now() + 60s`. A crashed worker's jobs are picked up again once `locked_until` passes.
+9. Build the request body from the current `record_fields` values for the job's field names, not values saved at enqueue time. Drop any field whose `set_by` is now `'sf'`, because a newer Salesforce edit holds it (section 7). If no field is left, mark the job `done` without calling Salesforce.
+10. If the job is a contact and its customer has no `sf_id` yet, put the job back with a later `next_attempt_at`. Otherwise take a token from the rate limiter (50 a second, 80 in catch-up), and call the Salesforce create (using our id as the External ID) or update.
+11. Handle the result:
+    - 2xx: `status = 'done'`, `sent_at = now()`, and save the values sent in `sent_values` (used to recognise the echo). For a create, save the returned `sf_id` on `records`.
+    - 429, 503, a timeout, or unreachable: `status = 'pending'`, `attempts` + 1, and `next_attempt_at` from `Retry-After` if given, otherwise exponential backoff with jitter. Also pause the rate limiter for that time. The job is kept.
+    - 401 or 403: treat like unreachable. Pause the worker and alert. An expired credential must not turn every job into a permanent failure.
+    - Other 4xx (for example a validation error): `status = 'failed'`, with `last_error` saved, and an alert. The row stays. It does not block the record: the next edit creates a new job, which sends the current values.
+12. Every attempt takes a token, so retries count against the cap.
+
+**The 30-second budget (both systems up)**
+
+| Step | Portal to Salesforce | Salesforce to portal |
+|---|---|---|
+| Commit or receive | commit ≤ 0.1 s | webhook delivery by Salesforce, assumed ≤ 5 s (not ours) |
+| Wait for pickup | worker poll ≤ 1 s | none, applied in the request |
+| Rate-limit wait | about 0 (20/s load against a 50/s limit) | none |
+| Our work | API call ≈ 2 s typical | transaction ≤ 0.5 s |
+| **Typical total** | **about 3 s** | **about 6 s** |
+| One retry allowed | 0.1 + 1 + 10 (timeout) + 2 (backoff) + 2 = about 15 s | not applicable |
+
+Both are under 30 s. One failed attempt still fits. A second failed attempt does not, and the thirty seconds only applies while both systems are up.
+
 ## 7. The rule when both sides change the same record
 
-This section replaces my earlier "whichever our system processes last wins" rule. Processing order is arrival order, and arrival order is accidental. Two cases showed it was wrong:
+The rule does not use "whichever our system processes last wins". Processing order is arrival order, and arrival order is accidental. Two cases show why:
 
 - After the outage, an old portal edit from hour 1 drains and lands after a newer Salesforce edit. By arrival order, the old edit would win.
 - A delayed webhook for an old Salesforce edit arrives after a newer portal edit. By arrival order, the old edit would win.
@@ -209,6 +268,77 @@ Before the queue drains after an outage, run the reconciliation from question 1 
 
 If the reconciliation query is not available (question 1 answered no), this check can only use the webhooks we did receive, and a residual risk remains. I would flag it to the client.
 
-## Still to write
+## 8. Duplicate and out-of-order webhooks
 
-Sections 5 and 6 (inbound and outbound paths), 8 (duplicates and out-of-order), 9 (the loop rule), 10 (the outage, with the arithmetic from 1.1), 11 (three numbers to watch and when to call someone), and 12 (what is left out).
+- **Duplicate.** `processed_events.event_id` is a primary key and is inserted in the same transaction as the apply. A second delivery fails the insert, so we return 200 and do nothing. If we crash before commit, the event is not marked, so Salesforce's retry is processed normally.
+- **Older after newer.** Each field keeps `last_sf_at`. A webhook for a field with an earlier `occurredAt` is written to `field_history` with `became_current = false`, and the current value stays. If the times are equal, the higher `eventId` wins.
+- **Example.** Phone 111 at 10:00:05 arrives after phone 222 at 10:00:09. 222 stays current, and 111 is kept in history only. A city change in the same webhook is judged on its own `last_sf_at`, so it is unaffected.
+- **Older Salesforce event after a newer portal edit** is the cross-side case, handled in section 7.
+- **Not covered here:** a webhook that never arrives at all. Section 10 handles that.
+
+## 9. Stopping the loop
+
+Two layers:
+
+1. **Inbound never creates jobs.** Only portal saves write to `outbound_jobs`. This stops a loop at its source, whatever the echo looks like.
+2. **The echo changes nothing.** After we send city = Noida, Salesforce will probably send a webhook for city = Noida. We recognise it by two things together: `changedBy` is the dedicated integration user, and a done job sent this same value for this field. It only updates `sf_last_value`.
+
+Why layer 2 does not just compare "value equals current": finance sets city A and we send it. Two seconds later, finance sets city B, before the echo of A arrives. A comparison with the current value (B) sees a difference, and by section 7 a Salesforce event within the 5-second window wins, so A would replace B. Matching the echo to the done job that sent A avoids this.
+
+Late echo of an older value: if someone set city = Delhi in Salesforce after our write, our echo has an earlier `occurredAt` than `last_sf_at`, so it is history only (section 8).
+
+Assumption to confirm: a dedicated integration user is visible in `changedBy`. If not, echoes fall back to matching the done job's value alone, and the A-then-B case above can happen.
+
+## 10. The 6-hour outage
+
+Assumed load: 20 edits per second at peak, all counted as outbound. This is the worst case.
+
+**What is on disk during the outage**
+- Portal saves keep working.
+- Every save adds or merges a row in `outbound_jobs`, which is on disk, so a restart loses nothing. Jobs that were `in_flight` when the process died are picked up again after `locked_until`.
+- The worker gets errors, backs off, and probes occasionally. It keeps every job.
+
+**Backlog**
+- 6 hours = 6 × 3,600 = 21,600 seconds.
+- 21,600 × 20 = 432,000 jobs at most. Merging pending jobs for the same record makes the real number lower, but the numbers do not rely on it.
+
+**Drain time** (new edits keep arriving at 20 a second, so free capacity is the speed minus 20)
+
+| Worker speed | Free capacity | Time to drain |
+|---|---|---|
+| Normal, 50/s | 30/s | 432,000 ÷ 30 = 14,400 s = 240 min |
+| **Catch-up mode, 80/s (used)** | 60/s | 432,000 ÷ 60 = 7,200 s = **120 min** |
+| Theoretical limit, 100/s | 80/s | 432,000 ÷ 80 = 5,400 s = 90 min |
+
+Catch-up mode runs at 80/s, which leaves 20 calls a second of the cap for retries and the reconciliation calls below. It switches back to 50/s once the backlog is empty. The theoretical row is for comparison only, because it leaves no room for retries.
+
+**Recovery order**
+1. Salesforce is reachable again. The worker's probe succeeds.
+2. Reconcile first. Ask Salesforce for records changed since the outage began, and apply each result through the normal inbound path (section 5), so the same duplicate and ordering rules apply.
+3. Then drain the queue in catch-up mode. Before each send, the worker drops any field that a newer Salesforce edit now holds (section 6, step 9, and section 7).
+
+**Webhooks lost during the outage**
+- Salesforce may never resend them.
+- Assumption: we can ask Salesforce for records changed since the outage started, for example by `SystemModstamp` (question 1 in section 1.4).
+- At an assumed 200 records per page, and counting the same 432,000 as changes, that is 432,000 ÷ 200 = 2,160 calls. At 80 a second that takes 2,160 ÷ 80 = 27 seconds of cap, which is small next to the outbound drain.
+- If this query does not exist, those Salesforce edits are lost unless we already have them. That is an open question for the client.
+
+## 11. Three numbers to watch, and when to call someone
+
+| Number | Normal | Warn | Call someone | Why this value |
+|---|---|---|---|---|
+| Age of the oldest ready job (pending and past its `next_attempt_at`) | under 5 s | 30 s | 60 s | 30 s is the sync target. At 60 s we have missed it twice over. |
+| Number of pending jobs | under 100 | 1,000 | 1,500 and rising | At 50 a second, 1,500 jobs is 30 s of work. Beyond that the worker cannot clear the queue within the target even at full speed. |
+| Jobs in `failed`, and 429 responses | none | any failed job (a ticket) | any 429, or failed jobs rising | A 429 means we went over the cap. A failed job is an edit that Salesforce rejected and that nobody has fixed. |
+
+During a known Salesforce outage the first two are expected to grow, so the alert is a notification and not a page. It becomes a page if Salesforce is reachable and they are still rising.
+
+## 12. What is left out of this weekend's work
+
+- Deletes, a visual user interface, a second region, and a load test against real Salesforce (out of scope in the brief).
+- Partitioning `field_history` by date, and pruning `processed_events` and done jobs after their retention period.
+- More than one sender. It needs a shared limiter, which is described but not designed in section 2.
+- Drift checks outside an outage, such as a periodic reconcile over a recent window. A single lost webhook leaves the two sides different until the next edit or the next outage recovery. I would add this next.
+- A tool to inspect and replay `failed` jobs. For now they are fixed by hand.
+- A conditional update on the Salesforce side (question 2). If Salesforce supports it, it would replace the skew-window rule on the outbound path.
+- Validation beyond the field list and basic phone and email checks.
