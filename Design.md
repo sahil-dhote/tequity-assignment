@@ -41,6 +41,56 @@
 6. **Does one API call carry several fields of a record?** Assumed yes, but the numbers count one call per edit anyway.
 7. **Peak rate.** If the real peak is 5 times higher (100 edits a second, all outbound), it reaches the whole 100 a second cap. Steady state at 50 a second would fall behind, and there would be no headroom for retries or catch-up, so the backlog would never drain. I would then need to merge several edits to one record into one call, or ask the client for a higher cap.
 
+## 2. The systems, who calls whom
+
+Decision: two processes from one codebase, with Postgres as the handoff between them.
+
+```
+Sales user -> Salesforce --(A) HTTPS webhook--> [Webhook/API service] --writes--> Postgres
+Finance user -> Portal ----(portal save)------> [Webhook/API service] --writes--> Postgres
+                                                                                    |  outbound_jobs table
+Salesforce <--(B) HTTPS record API-- [Sync worker] <------------------reads---------+
+```
+
+### The two processes
+
+- **Webhook/API service.**
+  - It receives Salesforce webhooks and portal saves.
+  - It checks the request, applies it to Postgres in one transaction, and replies.
+  - It never calls Salesforce.
+- **Sync worker.**
+  - It reads pending jobs from Postgres and calls the Salesforce record API.
+  - It is the only place that sends to Salesforce, so the 100/s cap is enforced in one place (we run at 50/s steady, 80/s catch-up).
+  - It receives no inbound calls.
+  - Rate cap and ordering: I run one active sender. The cap is shared by everything that calls Salesforce, so two workers with separate counters could together go over 100/s. A second worker may run only if it shares one limiter (for example a token counter row in Postgres). 50 to 80 calls a second is small, so one sender is enough.
+
+### What crosses between them
+
+Rows in the `outbound_jobs` table in Postgres. A job is "record X, these changed fields, create or update". The service writes it and the worker reads it.
+
+### Why Postgres and not the alternatives
+
+- In-memory queue: lost on restart, which the brief explicitly forbids.
+- Broker (SQS or Redis): another system to run. It also creates a two-write problem: the edit could be saved but the message lost, or the reverse. With Postgres, the edit and its job are saved in one transaction, so either both exist or neither does.
+- Postgres: 50 jobs a second is tiny for it. The worker claims jobs with `FOR UPDATE SKIP LOCKED`. It claims only the oldest pending job of each record, so two jobs for one record are never sent out of order or at the same time.
+
+### Why two processes and not one
+
+- If the worker is slow or stuck on a Salesforce outage, webhooks and portal saves keep working.
+- I can restart or scale each side on its own, within the one-sender rule above.
+
+### Interfaces
+
+- Salesforce to us: `POST /webhooks/salesforce` over HTTPS. I assume a shared-secret signature check.
+- Portal to us: `PATCH /records/:id`. The actor comes from the logged-in session. The save gets a client-supplied idempotency key, so a double-click does not make two edits.
+- Us to Salesforce: record API create (`POST`) and update (`PATCH`).
+
+### Identity of a record
+
+- A record created in the portal gets our own id first. I assume Salesforce has an External ID field we can fill with it, so a retried create does not make a second record. If not, the create needs a lookup first.
+- Inbound lookup order: by `sf_id`, then by External ID, then create a new record. The last step is for a record created in Salesforce. The second step is for the echo of our own create, which arrives with a Salesforce id we have not stored yet.
+- When our create succeeds, we store the returned Salesforce id in `records.sf_id`.
+
 ## 3. Subproblems, in the order I would build them
 
 Risk here means the cost of being wrong: a mistake in an early item forces a redo of everything built on it. The riskiest items come first, and each is named as a problem before any component is added for it.
@@ -49,7 +99,7 @@ Risk here means the cost of being wrong: a mistake in an early item forces a red
    - Questions 1, 2 and 3 in section 1.4 (changed-records query, conditional update, clock skew) decide the conflict rule and the outage recovery.
    - Why first: asking the client is cheap now and expensive after the design is built on a wrong guess.
 1. **Per-field data model and history.**
-   - Each field stores its current value, `sf_last_value`, the time and source of the edit that set it (`sf_time`, `portal_time`), and the actor.
+   - Each field stores its current value, `sf_last_value`, the time and source of the edit that set it (`last_sf_at`, `last_portal_at`), and the actor.
    - Every change goes into an append-only history table.
    - Why: every other rule (order, duplicates, loops, conflicts) depends on this shape. If it is wrong, everything on top is redone.
 2. **The winner rule (conflict and out-of-order).**
@@ -84,6 +134,60 @@ Risk here means the cost of being wrong: a mistake in an early item forces a red
    - Why last: it checks the earlier work rather than adding to it.
 
 The thread running through this: the risky parts are the data rules (1 and 2) and the durability and rate behaviour (5 to 7). Everything else is plumbing around them. The data rules come first because they are cheap to test and costly to get wrong. I add a component, such as the queue or the worker, only when a specific subproblem needs it.
+## 4. The data we store
+
+### `records`, one row per customer or contact
+
+- `id` (uuid, primary key), `sf_id` (unique, null until Salesforce knows it), `external_id` (our id, sent to Salesforce), `object_type` ('Customer' or 'Contact'), `created_at`.
+- A contact's customer is a field (`customer`) in `record_fields`, not a column here. That way a change of customer gets history and the winner rule like any other field.
+
+### `record_fields`, the current value of each field
+
+- Primary key is `(record_id, field_name)`.
+- Columns:
+  - `value`: the current value.
+  - `set_by`: 'sf' or 'portal', whichever won.
+  - `sf_last_value`: the last value Salesforce is known to hold for this field. It is the baseline for a full-record webhook (section 1.2) and for echo detection.
+  - `last_sf_at`: the highest Salesforce `occurredAt` applied to this field, and `last_sf_event_id`, its tiebreak.
+  - `last_portal_at`: the Postgres commit time of the latest portal edit, and `portal_version`, its tiebreak.
+  - `updated_at`, `updated_by`: for audit only. They are not used in any comparison.
+- Fields are rows rather than columns, so edits to different fields never touch the same row. That keeps merging simple.
+- A webhook that loses to a newer portal edit still updates `sf_last_value` and `last_sf_at`, because they describe what Salesforce holds, not what we show. Only `value` stays unchanged.
+- The winner for a field comes from `last_sf_at` and `last_portal_at` under the rule in section 7.
+
+### `field_history`, append-only, never updated or deleted
+
+- `id`, `record_id`, `field_name`, `old_value`, `new_value`, `source`, `actor`, `event_time` (the source's own clock), `recorded_at` (our clock), `event_id` (null for portal edits), `became_current` (false if it lost), `reason` (why it lost).
+- A losing edit is still written here, which meets the "dropping history is losing a change" rule.
+
+### `processed_events`, for duplicates
+
+- `event_id` (primary key), `received_at`. We insert it in the same transaction as the apply. If the insert hits a conflict, the webhook is a duplicate, and we return 200 and do nothing.
+- Rows can be pruned after a retention period (for example 30 days). Left out this weekend.
+
+### `outbound_jobs`, the handoff to the worker
+
+- `id`, `record_id`, `op` ('create' or 'update'), `changed_fields` (json of field names and the values sent), `edit_at` (the portal commit time of the edit), `status` (pending, in_flight, done, failed), `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at`.
+- Only portal edits create jobs.
+- Before sending, the worker checks each field against `record_fields`. If a newer Salesforce edit now holds it, the field is dropped from the job (section 7).
+- Done jobs are kept for a while (for example 24 hours) so we can recognise an echo.
+
+### How these support the rules
+
+- **Duplicate:** the `processed_events` primary key.
+- **Out of order:** `last_sf_at` per field, plus `became_current` in the history.
+- **Loop:** inbound handling never writes to `outbound_jobs`. An echo is recognised by two things together: the integration user in `changedBy`, and a done job that sent the same value for that field. The echo changes only `sf_last_value`. It never touches `value`.
+- **Outage:** pending jobs are rows, so they survive a restart.
+
+### Why the echo needs the done job, not just "value equals current"
+
+Finance sets the city to A, and we send it. Two seconds later, before the echo of A arrives, finance sets it to B. The echo of A now arrives with a Salesforce time inside the 5-second skew window of B. By section 7, Salesforce wins inside the window, so A would replace B. Matching the echo to the done job that sent A prevents that.
+
+### Open points
+
+- **Integration user (assumption to confirm).** The echo rule needs Salesforce to tell us who made a change, so we need a dedicated integration user in `changedBy`. If it cannot, echoes fall back to the value match alone, and the case above becomes possible.
+- **Parent not yet known.** A contact webhook can arrive before its customer. I would store the customer's Salesforce id and resolve it when the customer arrives.
+- **History growth.** At 5M records and a few fields each, `field_history` will be large. Partitioning it by date is left out of this weekend's work.
 
 ## 7. The rule when both sides change the same record
 
@@ -107,11 +211,4 @@ If the reconciliation query is not available (question 1 answered no), this chec
 
 ## Still to write
 
-Section 2 (systems, who calls whom, whether the webhook endpoint and sync worker are one service or two, and what crosses between them), section 4 (the data: per field `value`, `sf_last_value`, `sf_time`, `portal_time`, plus the append-only history table, a processed-events table and the outbound job table), sections 5 and 6 (inbound and outbound paths), 8 (duplicates and out-of-order), 9 (the loop rule), 10 (the outage, with the arithmetic from 1.1), 11 (three numbers to watch and when to call someone), and 12 (what is left out).
-
-
-
-
-
-
-
+Sections 5 and 6 (inbound and outbound paths), 8 (duplicates and out-of-order), 9 (the loop rule), 10 (the outage, with the arithmetic from 1.1), 11 (three numbers to watch and when to call someone), and 12 (what is left out).
